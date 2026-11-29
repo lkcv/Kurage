@@ -113,6 +113,7 @@ class _CbzReaderState extends State<CbzReader>
   late String direction;
   bool _loading = true;
   bool _showOverlay = false;
+  bool _overlayPinned = false;
   bool _exiting = false;
   bool _appResumed = true;
   int _currentPage = 0;
@@ -189,7 +190,10 @@ class _CbzReaderState extends State<CbzReader>
   @override
   void initState() {
     super.initState();
-    if (Platform.isLinux) LinuxGamepadInput.instance.addListener(_onGamepad);
+    if (Platform.isLinux) {
+      LinuxGamepadInput.instance.addListener(_onGamepad);
+      FocusManager.instance.addEarlyKeyEventHandler(_onReaderKey);
+    }
     WidgetsBinding.instance.addObserver(this);
     title = widget.title;
     comicId = widget.comicId;
@@ -221,7 +225,10 @@ class _CbzReaderState extends State<CbzReader>
 
   @override
   void dispose() {
-    if (Platform.isLinux) LinuxGamepadInput.instance.removeListener(_onGamepad);
+    if (Platform.isLinux) {
+      FocusManager.instance.removeEarlyKeyEventHandler(_onReaderKey);
+      LinuxGamepadInput.instance.removeListener(_onGamepad);
+    }
     WidgetsBinding.instance.removeObserver(this);
     DownloadQueue.instance.removeListener(_onDownloadQueueChanged);
     _volumeSwipeMessageTimer?.cancel();
@@ -1057,7 +1064,7 @@ class _CbzReaderState extends State<CbzReader>
     final isRightTap = tapX > screenWidth - zone;
 
     if (!isLeftTap && !isRightTap) {
-      _toggleOverlay();
+      _toggleOverlay(fromGesture: true);
       return;
     }
 
@@ -1087,6 +1094,30 @@ class _CbzReaderState extends State<CbzReader>
     _stepPage(_wheelDelta > 0 ? 1 : -1);
     _wheelDelta = 0;
     _lastWheelTurn = now;
+  }
+
+  KeyEventResult _onReaderKey(KeyEvent event) {
+    if (!mounted ||
+        _loading ||
+        _exiting ||
+        !_appResumed ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isAltPressed ||
+        keyboard.isControlPressed ||
+        keyboard.isMetaPressed ||
+        keyboard.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    if (event.logicalKey != LogicalKeyboardKey.keyO) {
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyDownEvent && !event.synthesized) {
+      _toggleOverlay();
+    }
+    return KeyEventResult.handled;
   }
 
   bool _onGamepad(String action, bool pressed) {
@@ -1857,17 +1888,27 @@ class _CbzReaderState extends State<CbzReader>
     );
   }
 
-  void _toggleOverlay() {
-    if (_gestureHadMultitouch || _edgeTurnConsumed || _edgePageTurnPending) {
+  void _toggleOverlay({bool fromGesture = false}) {
+    if (fromGesture &&
+        (_gestureHadMultitouch || _edgeTurnConsumed || _edgePageTurnPending)) {
       return;
     }
-    setState(() => _showOverlay = !_showOverlay);
+    if (Platform.isLinux) {
+      _mouseOverlayTimer?.cancel();
+      setState(() {
+        _overlayPinned = !_overlayPinned;
+        _showOverlay = _overlayPinned;
+      });
+    } else {
+      setState(() => _showOverlay = !_showOverlay);
+    }
   }
 
   void _onMouseHover(PointerHoverEvent event) {
     if (!Platform.isLinux ||
         event.kind != PointerDeviceKind.mouse ||
-        _exiting) {
+        _exiting ||
+        _overlayPinned) {
       return;
     }
     _mouseOverlayTimer?.cancel();
@@ -1877,7 +1918,9 @@ class _CbzReaderState extends State<CbzReader>
 
   void _hideMouseOverlay() {
     _mouseOverlayTimer?.cancel();
-    if (mounted && _showOverlay) setState(() => _showOverlay = false);
+    if (mounted && _showOverlay && !_overlayPinned) {
+      setState(() => _showOverlay = false);
+    }
   }
 
   void _exit() {
@@ -2117,7 +2160,9 @@ class _CbzReaderState extends State<CbzReader>
                       _readerPointerEnd(event, cancelled: true),
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTapUp: isVertical ? (_) => _toggleOverlay() : _handleTap,
+                    onTapUp: isVertical
+                        ? (_) => _toggleOverlay(fromGesture: true)
+                        : _handleTap,
                     child: isVertical ? _buildVertical() : _buildPager(isRtl),
                   ),
                 ),

@@ -203,7 +203,9 @@ class _DesktopShortcutsOverlayState extends State<DesktopShortcutsOverlay> {
                           ),
                           const _ShortcutRow(
                             action: 'Reader overlay',
-                            keys: [],
+                            keys: [
+                              ['O'],
+                            ],
                             mouse: [
                               _MouseControl('Center click', _MousePart.click),
                             ],
