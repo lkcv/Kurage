@@ -859,28 +859,43 @@ class _VolumeReaderSession extends StatefulWidget {
 
 class _VolumeReaderSessionState extends State<_VolumeReaderSession> {
   late int _index;
-  bool _changedVolume = false;
   bool _openingVolume = false;
-  int? _rollbackIndex;
+  AdjacentVolumeStart? _adjacentVolumeStart;
+  int? _pendingIndex;
+  AdjacentVolumeStart? _pendingStart;
+  Completer<String?>? _handoff;
+  Timer? _handoffSpinnerTimer;
+  bool _showHandoffSpinner = false;
+  bool _closing = false;
 
-  void _recoverFailedContinuation() {
-    if (!mounted || _rollbackIndex == null) return;
-    final previous = _rollbackIndex!;
-    _rollbackIndex = null;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Could not open adjacent volume'),
-        duration: Duration(seconds: 2),
-      ),
-    );
+  void _finishHandoff(Completer<String?> handoff, String? error) {
+    if (!mounted || !identical(_handoff, handoff)) return;
+    _handoffSpinnerTimer?.cancel();
     setState(() {
-      _index = previous;
-      _changedVolume =
-          _index !=
-          widget.orderedEntries.indexWhere(
-            (entry) => entry.id == widget.initialEntry.id,
-          );
+      if (error == null) {
+        _index = _pendingIndex!;
+        _adjacentVolumeStart = _pendingStart;
+      }
+      _pendingIndex = null;
+      _pendingStart = null;
+      _handoff = null;
+      _showHandoffSpinner = false;
     });
+    handoff.complete(error);
+  }
+
+  void _onExitStarted() {
+    _closing = true;
+    final handoff = _handoff;
+    if (handoff != null) _finishHandoff(handoff, 'Reader closed');
+  }
+
+  @override
+  void dispose() {
+    _handoffSpinnerTimer?.cancel();
+    _handoff?.complete('Reader closed');
+    _handoff = null;
+    super.dispose();
   }
 
   @override
@@ -907,14 +922,16 @@ class _VolumeReaderSessionState extends State<_VolumeReaderSession> {
     }
   }
 
-  Entry? _adjacent(int delta) {
-    final target = _index + delta;
-    return _index >= 0 && target >= 0 && target < widget.orderedEntries.length
+  Entry? _adjacent(int delta, {int? index}) {
+    final origin = index ?? _index;
+    final target = origin + delta;
+    return origin >= 0 && target >= 0 && target < widget.orderedEntries.length
         ? widget.orderedEntries[target]
         : null;
   }
 
-  Future<String?> _openAdjacent(int delta) async {
+  Future<String?> _openAdjacent(int delta, {required bool fromDesktop}) async {
+    if (_closing) return 'Reader closed';
     if (_openingVolume) return 'Already opening a volume';
     final candidate = _adjacent(delta);
     if (candidate == null) {
@@ -947,8 +964,10 @@ class _VolumeReaderSessionState extends State<_VolumeReaderSession> {
         ).status;
         if (connection != ConnectionStatus.online) {
           final count = await ReaderPageCache.getPageCount(entry.id);
-          final savedIndex =
-              (await ReaderPageCache.getCurrentPage(entry.id)) ?? entry.pageNum;
+          final savedIndex = fromDesktop && count != null && count > 0
+              ? (delta > 0 ? 0 : count - 1)
+              : (await ReaderPageCache.getCurrentPage(entry.id)) ??
+                    entry.pageNum;
           final cached =
               count != null &&
               count > 0 &&
@@ -960,19 +979,23 @@ class _VolumeReaderSessionState extends State<_VolumeReaderSession> {
           if (!cached) return 'Volume unavailable offline';
         }
       }
-      if (!mounted) return 'Reader closed';
+      if (!mounted || _closing) return 'Reader closed';
+      final handoff = Completer<String?>();
       setState(() {
-        _rollbackIndex = _index;
-        _index += delta;
-        _changedVolume =
-            _index !=
-            widget.orderedEntries.indexWhere(
-              (entry) => entry.id == widget.initialEntry.id,
-            );
+        _handoff = handoff;
+        _pendingIndex = _index + delta;
+        _pendingStart = fromDesktop
+            ? (delta > 0 ? AdjacentVolumeStart.first : AdjacentVolumeStart.last)
+            : null;
       });
-      // The keyed reader owns the target volume. If its load fails, recover
-      // the previous reader instead of popping the whole session.
-      return null;
+      // Fast handoffs need no spinner. Slow ones retain the outgoing page
+      // with feedback, without imposing a minimum transition duration.
+      _handoffSpinnerTimer = Timer(const Duration(milliseconds: 250), () {
+        if (mounted && identical(_handoff, handoff)) {
+          setState(() => _showHandoffSpinner = true);
+        }
+      });
+      return await handoff.future;
     } catch (error) {
       logger.w('Could not switch volumes: $error');
       return 'Could not open volume';
@@ -981,31 +1004,64 @@ class _VolumeReaderSessionState extends State<_VolumeReaderSession> {
     }
   }
 
+  Widget _buildSessionReader(int index, {required bool staged}) {
+    final entry = index >= 0
+        ? widget.orderedEntries[index]
+        : widget.initialEntry;
+    final handoff = staged ? _handoff : null;
+    final changed = entry.id != widget.initialEntry.id;
+    final blocked = staged || _pendingIndex != null;
+    return AbsorbPointer(
+      key: ValueKey(entry.id),
+      absorbing: blocked,
+      child: ExcludeFocus(
+        excluding: blocked,
+        child: CbzReader(
+          key: ValueKey(entry.id),
+          title: entry.title,
+          comicId: entry.id,
+          openingReady: widget.openingReady,
+          openingState: widget.openingState,
+          skipReturnFade: widget.skipReturnFade,
+          nextVolumeTitle: _adjacent(1, index: index)?.title,
+          nextVolumeCover: _adjacent(1, index: index)?.imagePath,
+          onNextVolume: (fromDesktop) =>
+              _openAdjacent(1, fromDesktop: fromDesktop),
+          previousVolumeTitle: _adjacent(-1, index: index)?.title,
+          previousVolumeCover: _adjacent(-1, index: index)?.imagePath,
+          onPreviousVolume: (fromDesktop) =>
+              _openAdjacent(-1, fromDesktop: fromDesktop),
+          adjacentVolumeStart: staged ? _pendingStart : _adjacentVolumeStart,
+          onPrepareCoverReturn: !staged && changed ? _prepareCoverReturn : null,
+          continuingVolume: staged,
+          stagedContinuation: staged,
+          onExitStarted: staged ? null : _onExitStarted,
+          onContinuationReady: handoff == null
+              ? null
+              : () => _finishHandoff(handoff, null),
+          onContinuationLoadFailed: handoff == null
+              ? null
+              : () => _finishHandoff(handoff, 'Could not open adjacent volume'),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final entry = _index >= 0
-        ? widget.orderedEntries[_index]
-        : widget.initialEntry;
-    return CbzReader(
-      key: ValueKey(entry.id),
-      title: entry.title,
-      comicId: entry.id,
-      openingReady: widget.openingReady,
-      openingState: widget.openingState,
-      skipReturnFade: widget.skipReturnFade,
-      nextVolumeTitle: _adjacent(1)?.title,
-      nextVolumeCover: _adjacent(1)?.imagePath,
-      onNextVolume: () => _openAdjacent(1),
-      previousVolumeTitle: _adjacent(-1)?.title,
-      previousVolumeCover: _adjacent(-1)?.imagePath,
-      onPreviousVolume: () => _openAdjacent(-1),
-      onPrepareCoverReturn: _changedVolume ? _prepareCoverReturn : null,
-      // Returning to the initially tapped volume can still be a reload;
-      // failure must recover the previous working reader in that case too.
-      continuingVolume: _rollbackIndex != null,
-      onContinuationLoadFailed: _rollbackIndex != null
-          ? _recoverFailedContinuation
-          : null,
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (_pendingIndex != null)
+          _buildSessionReader(_pendingIndex!, staged: true),
+        // The outgoing reader is opaque and remains above the incoming one
+        // until the incoming image reports its first painted frame.
+        _buildSessionReader(_index, staged: false),
+        if (_showHandoffSpinner)
+          const IgnorePointer(
+            child: Center(child: CircularProgressIndicator()),
+          ),
+      ],
     );
   }
 }

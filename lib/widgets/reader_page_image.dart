@@ -13,12 +13,14 @@ class ReaderPageImage extends StatefulWidget {
     required this.index,
     required this.cache,
     required this.zoomScale,
+    this.frameBuilder,
   });
 
   final File file;
   final int index;
   final ReaderPrefilterCache cache;
   final ValueListenable<double> zoomScale;
+  final ImageFrameBuilder? frameBuilder;
 
   @override
   State<ReaderPageImage> createState() => _ReaderPageImageState();
@@ -77,6 +79,7 @@ class _ReaderPageImageState extends State<ReaderPageImage> {
       fit: BoxFit.contain,
       gaplessPlayback: true,
       filterQuality: FilterQuality.high,
+      frameBuilder: widget.frameBuilder,
     );
     final filteredProvider = _filtered;
     if (filteredProvider == null) return original;

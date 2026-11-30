@@ -55,6 +55,9 @@ class _ReaderScrollBehavior extends MaterialScrollBehavior {
   }
 }
 
+/// Explicit destination for desktop volume-boundary navigation.
+enum AdjacentVolumeStart { first, last }
+
 class CbzReader extends StatefulWidget {
   final String title;
   final String comicId;
@@ -69,15 +72,19 @@ class CbzReader extends StatefulWidget {
   /// Available only when reading directly from an ordered Collection session.
   final String? nextVolumeTitle;
   final String? nextVolumeCover;
-  final Future<String?> Function()? onNextVolume;
+  final Future<String?> Function(bool fromDesktop)? onNextVolume;
   final String? previousVolumeTitle;
   final String? previousVolumeCover;
-  final Future<String?> Function()? onPreviousVolume;
+  final Future<String?> Function(bool fromDesktop)? onPreviousVolume;
+  final AdjacentVolumeStart? adjacentVolumeStart;
 
   /// Prepare the active volume's cover position before popping this route.
   final Future<void> Function()? onPrepareCoverReturn;
   final bool continuingVolume;
   final VoidCallback? onContinuationLoadFailed;
+  final bool stagedContinuation;
+  final VoidCallback? onContinuationReady;
+  final VoidCallback? onExitStarted;
 
   const CbzReader({
     super.key,
@@ -92,9 +99,13 @@ class CbzReader extends StatefulWidget {
     this.previousVolumeTitle,
     this.previousVolumeCover,
     this.onPreviousVolume,
+    this.adjacentVolumeStart,
     this.onPrepareCoverReturn,
     this.continuingVolume = false,
     this.onContinuationLoadFailed,
+    this.stagedContinuation = false,
+    this.onContinuationReady,
+    this.onExitStarted,
   });
 
   @override
@@ -112,8 +123,11 @@ class _CbzReaderState extends State<CbzReader>
   late List<String> pages = [];
   late String direction;
   bool _loading = true;
+  bool _continuationFrameScheduled = false;
   bool _showOverlay = false;
   bool _overlayPinned = false;
+  // A replacement reader must receive a fresh key down before accepting repeats.
+  final Set<PhysicalKeyboardKey> _readerPageKeys = {};
   bool _exiting = false;
   bool _appResumed = true;
   int _currentPage = 0;
@@ -203,6 +217,14 @@ class _CbzReaderState extends State<CbzReader>
   }
 
   @override
+  void didUpdateWidget(covariant CbzReader oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.stagedContinuation && !widget.stagedContinuation) {
+      _updatePrefilterPause();
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appResumed = state == AppLifecycleState.resumed;
     if (!_appResumed) {
@@ -214,7 +236,11 @@ class _CbzReaderState extends State<CbzReader>
     // discarding images that survived in either cache.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_appResumed) return;
-      if (!_loading && !_exiting && pageNums > 0) {
+      if (!_loading &&
+          !_exiting &&
+          !_volumeSwipePending &&
+          !widget.stagedContinuation &&
+          pageNums > 0) {
         _precacheAround(_currentPage);
         _prefilter.retryMissing();
       }
@@ -310,6 +336,15 @@ class _CbzReaderState extends State<CbzReader>
     );
   }
 
+  int _initialPage(int count, int savedPage) {
+    final last = count > 0 ? count - 1 : 0;
+    return switch (widget.adjacentVolumeStart) {
+      AdjacentVolumeStart.first => 0,
+      AdjacentVolumeStart.last => last,
+      null => savedPage.clamp(0, last).toInt(),
+    };
+  }
+
   Future<void> _load() async {
     try {
       direction = AppSettingsStore.current.readingDirection.toLowerCase();
@@ -326,10 +361,10 @@ class _CbzReaderState extends State<CbzReader>
         final cachedCount = await ReaderPageCache.getPageCount(comicId);
         if (cachedCount != null && cachedCount > 0) {
           pageNums = cachedCount;
-          final cachedIndex =
-              ((await ReaderPageCache.getCurrentPage(comicId)) ?? pageNum)
-                  .clamp(0, pageNums - 1)
-                  .toInt();
+          final cachedIndex = _initialPage(
+            pageNums,
+            (await ReaderPageCache.getCurrentPage(comicId)) ?? pageNum,
+          );
           final saved = await ReaderPageCache.getPage(comicId, cachedIndex);
           if (saved != null) {
             _pageCache[cachedIndex] = saved;
@@ -345,6 +380,7 @@ class _CbzReaderState extends State<CbzReader>
             SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
             await _finishOpening();
             if (!mounted) return;
+            if (widget.adjacentVolumeStart != null) saveProgress(_currentPage);
             // Reopening never needs the network for the retained page.
             // The cache is touched before adjacent-page prefetch begins.
             ReaderPageCache.touch(
@@ -392,8 +428,7 @@ class _CbzReaderState extends State<CbzReader>
           ..addAll(_chaptersFromNames(originalNames));
       }
 
-      final lastPage = pageNums == 0 ? 0 : pageNums - 1;
-      _currentPage = pageNum.clamp(0, lastPage).toInt();
+      _currentPage = _initialPage(pageNums, pageNum);
       _pageController = PageController(initialPage: _currentPage);
       if (_isStreaming || pages.isNotEmpty) {
         await ReaderPageCache.saveWindow(
@@ -407,7 +442,10 @@ class _CbzReaderState extends State<CbzReader>
       }
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
       await _finishOpening();
-      if (mounted) _precacheAround(_currentPage);
+      if (mounted) {
+        if (widget.adjacentVolumeStart != null) saveProgress(_currentPage);
+        _precacheAround(_currentPage);
+      }
     } catch (e, s) {
       logger.e('CbzReader: load failed: $e\n$s');
       if (!mounted) return;
@@ -492,6 +530,9 @@ class _CbzReaderState extends State<CbzReader>
   /// Keep the cover visible until the page is decoded and painted.
   /// Without an opening route, preserve the existing loading behavior.
   Future<void> _finishOpening() async {
+    if (widget.stagedContinuation && pageNums <= 0) {
+      throw StateError('Adjacent volume contains no pages');
+    }
     if (widget.openingReady != null && pageNums > 0) {
       if (!await _waitUntilCoverExpanded()) return;
       final file = await _loadPageFile(_currentPage);
@@ -501,7 +542,31 @@ class _CbzReaderState extends State<CbzReader>
       if (!status.keepAlive && !(status.live && !status.pending)) {
         _setOpeningState(ReaderOpeningState.loadingPage);
       }
-      await precacheImage(provider, context);
+      if (widget.stagedContinuation) {
+        Object? decodeError;
+        await precacheImage(
+          provider,
+          context,
+          onError: (error, _) => decodeError = error,
+        );
+        final error = decodeError;
+        if (error != null) throw error;
+        // Continuous reading currently starts at the top of the viewport,
+        // regardless of the saved page used by the opening predecode.
+        if (mounted && direction == 'vertical' && _currentPage != 0) {
+          final first = await _loadPageFile(0);
+          if (!mounted) return;
+          await precacheImage(
+            FileImage(first),
+            context,
+            onError: (error, _) => decodeError = error,
+          );
+          final firstError = decodeError;
+          if (firstError != null) throw firstError;
+        }
+      } else {
+        await precacheImage(provider, context);
+      }
     }
     if (!mounted) return;
     setState(() => _loading = false);
@@ -653,7 +718,12 @@ class _CbzReaderState extends State<CbzReader>
     final tapActive = _tapTicker.isActive;
     // Targeted resizes may run during tap animation, but not drag scrolling.
     final hardPaused =
-        !_appResumed || touches || opening || (_pagerScrolling && !tapActive);
+        !_appResumed ||
+        touches ||
+        opening ||
+        _volumeSwipePending ||
+        widget.stagedContinuation ||
+        (_pagerScrolling && !tapActive);
     _prefilter.setActivity(
       hardPaused: hardPaused,
       allowTapFinishDuringTouch:
@@ -1097,8 +1167,9 @@ class _CbzReaderState extends State<CbzReader>
   }
 
   KeyEventResult _onReaderKey(KeyEvent event) {
+    if (widget.stagedContinuation) return KeyEventResult.ignored;
+    if (event is KeyUpEvent) _readerPageKeys.remove(event.physicalKey);
     if (!mounted ||
-        _loading ||
         _exiting ||
         !_appResumed ||
         ModalRoute.of(context)?.isCurrent != true) {
@@ -1111,7 +1182,29 @@ class _CbzReaderState extends State<CbzReader>
         keyboard.isShiftPressed) {
       return KeyEventResult.ignored;
     }
-    if (event.logicalKey != LogicalKeyboardKey.keyO) {
+    final key = event.logicalKey;
+    if (direction != 'vertical' &&
+        (key == LogicalKeyboardKey.arrowLeft ||
+            key == LogicalKeyboardKey.arrowRight)) {
+      if (_loading || _volumeSwipePending) return KeyEventResult.handled;
+      if (event is KeyDownEvent && !event.synthesized) {
+        _readerPageKeys.add(event.physicalKey);
+      }
+      if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+          _readerPageKeys.contains(event.physicalKey)) {
+        final forward =
+            key ==
+            (direction == 'rtl'
+                ? LogicalKeyboardKey.arrowLeft
+                : LogicalKeyboardKey.arrowRight);
+        _stepPage(forward ? 1 : -1, allowAdjacent: true);
+      }
+      return KeyEventResult.handled;
+    }
+    if (_volumeSwipePending && key == LogicalKeyboardKey.keyO) {
+      return KeyEventResult.handled;
+    }
+    if (_loading || key != LogicalKeyboardKey.keyO) {
       return KeyEventResult.ignored;
     }
     if (event is KeyDownEvent && !event.synthesized) {
@@ -1121,6 +1214,7 @@ class _CbzReaderState extends State<CbzReader>
   }
 
   bool _onGamepad(String action, bool pressed) {
+    if (widget.stagedContinuation) return false;
     if (!pressed ||
         !mounted ||
         _loading ||
@@ -1130,11 +1224,14 @@ class _CbzReaderState extends State<CbzReader>
       return false;
     }
 
+    if (_volumeSwipePending && action != 'back' && action != 'help') {
+      return true;
+    }
     switch (action) {
       case 'left' || 'right':
         if (direction == 'vertical') return false;
         final forward = action == (direction == 'rtl' ? 'left' : 'right');
-        _stepPage(forward ? 1 : -1);
+        _stepPage(forward ? 1 : -1, allowAdjacent: true);
         return true;
       case 'up' || 'down':
         if (direction != 'vertical') return false;
@@ -1145,7 +1242,7 @@ class _CbzReaderState extends State<CbzReader>
           _scrollVertical(action == 'r1' ? 1 : -1);
         } else {
           final forward = action == (direction == 'rtl' ? 'l1' : 'r1');
-          _stepPage(forward ? 1 : -1);
+          _stepPage(forward ? 1 : -1, allowAdjacent: true);
         }
         return true;
       case 'confirm' || 'menu':
@@ -1175,12 +1272,35 @@ class _CbzReaderState extends State<CbzReader>
   }
 
   // Direct desktop turns must not wait behind animated edge-tap turns.
-  void _stepPage(int delta) {
+  void _stepPage(int delta, {bool allowAdjacent = false}) {
     final controller = _pageController;
-    if (controller == null || !controller.hasClients || pageNums == 0) return;
-    final current = (controller.page ?? _currentPage.toDouble()).round();
+    if (_volumeSwipePending ||
+        controller == null ||
+        !controller.hasClients ||
+        pageNums == 0) {
+      return;
+    }
+    final position = controller.page ?? _currentPage.toDouble();
+    final current = position.round();
     final target = current + delta;
-    if (target < 0 || target >= pageNums) return;
+    if (target < 0 || target >= pageNums) {
+      final adjacentTitle = delta > 0
+          ? widget.nextVolumeTitle
+          : widget.previousVolumeTitle;
+      final adjacentAction = delta > 0
+          ? widget.onNextVolume
+          : widget.onPreviousVolume;
+      if (allowAdjacent &&
+          Platform.isLinux &&
+          adjacentTitle != null &&
+          adjacentAction != null &&
+          (position - current).abs() < 0.02) {
+        _cancelTapAnimation();
+        _readerPageKeys.clear();
+        unawaited(_openAdjacentVolume(delta, fromDesktop: true));
+      }
+      return;
+    }
     _cancelTapAnimation();
     controller.jumpToPage(target);
   }
@@ -1581,12 +1701,16 @@ class _CbzReaderState extends State<CbzReader>
       _volumeSwipeDelta = 0;
       _volumeSwipeMessage = message;
     });
+    _updatePrefilterPause();
     _volumeSwipeMessageTimer = Timer(const Duration(milliseconds: 1600), () {
       if (mounted) setState(() => _volumeSwipeMessage = null);
     });
   }
 
-  Future<void> _openAdjacentVolume(int delta) async {
+  Future<void> _openAdjacentVolume(
+    int delta, {
+    bool fromDesktop = false,
+  }) async {
     if (_volumeSwipePending) return;
     final next = delta > 0;
     final title = next ? widget.nextVolumeTitle : widget.previousVolumeTitle;
@@ -1601,18 +1725,23 @@ class _CbzReaderState extends State<CbzReader>
       _volumeSwipeMessage = null;
       _volumeSwipeDelta = 0; // The pull indicator ends on release.
     });
+    _updatePrefilterPause();
     // Vertical reading has no per-page onPageChanged callback. Reaching the
     // bottom and deliberately advancing completes this volume as well.
     if (next && direction == 'vertical' && pageNums > 0) {
       saveProgress(pageNums - 1);
     }
     try {
-      final error = await action();
+      final error = await action(fromDesktop);
       // Success replaces this keyed reader; do not flash a message on success.
-      if (mounted && error != null) _showVolumeMessage(error);
+      if (mounted && !_exiting && error != null) _showVolumeMessage(error);
     } catch (error) {
       logger.w('CbzReader: adjacent volume unavailable: $error');
-      _showVolumeMessage('Could not open ${next ? 'next' : 'previous'} volume');
+      if (!_exiting) {
+        _showVolumeMessage(
+          'Could not open ${next ? 'next' : 'previous'} volume',
+        );
+      }
     }
   }
 
@@ -1702,7 +1831,31 @@ class _CbzReaderState extends State<CbzReader>
     );
   }
 
+  Widget _continuationFrame(
+    BuildContext context,
+    Widget child,
+    int? frame,
+    bool wasSynchronouslyLoaded,
+  ) {
+    if (frame != null &&
+        widget.stagedContinuation &&
+        !_continuationFrameScheduled) {
+      _continuationFrameScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.stagedContinuation && !_exiting) {
+          widget.onContinuationReady?.call();
+        }
+      });
+    }
+    return child;
+  }
+
   Widget _zoomablePage(int index, File file) {
+    final openingIndex = direction == 'vertical' ? 0 : _currentPage;
+    final ImageFrameBuilder? frameBuilder =
+        widget.stagedContinuation && index == openingIndex
+        ? _continuationFrame
+        : null;
     final scale = _zoomScales.putIfAbsent(
       index,
       () => ValueNotifier<double>(1.0),
@@ -1719,12 +1872,14 @@ class _CbzReaderState extends State<CbzReader>
               fit: BoxFit.contain,
               gaplessPlayback: true,
               filterQuality: FilterQuality.high,
+              frameBuilder: frameBuilder,
             )
           : ReaderPageImage(
               file: file,
               index: index,
               cache: _prefilter,
               zoomScale: scale,
+              frameBuilder: frameBuilder,
             ),
     );
   }
@@ -1908,6 +2063,8 @@ class _CbzReaderState extends State<CbzReader>
     if (!Platform.isLinux ||
         event.kind != PointerDeviceKind.mouse ||
         _exiting ||
+        _volumeSwipePending ||
+        widget.stagedContinuation ||
         _overlayPinned) {
       return;
     }
@@ -1926,6 +2083,7 @@ class _CbzReaderState extends State<CbzReader>
   void _exit() {
     if (_exiting) return;
     _exiting = true;
+    widget.onExitStarted?.call();
     unawaited(_finishExit());
   }
 
@@ -2111,9 +2269,9 @@ class _CbzReaderState extends State<CbzReader>
       // Material AppBar with a different font size during initialization.
       if (widget.continuingVolume) {
         return PopScope(
-          canPop: false,
+          canPop: widget.stagedContinuation,
           onPopInvokedWithResult: (didPop, result) {
-            if (!didPop) _exit();
+            if (!didPop && !widget.stagedContinuation) _exit();
           },
           child: const Scaffold(
             backgroundColor: Colors.black,
@@ -2132,9 +2290,9 @@ class _CbzReaderState extends State<CbzReader>
     final bool isVertical = direction == 'vertical';
 
     return PopScope(
-      canPop: false,
+      canPop: widget.stagedContinuation,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop) _exit();
+        if (!didPop && !widget.stagedContinuation) _exit();
       },
       child: Scaffold(
         backgroundColor: Colors.black,
