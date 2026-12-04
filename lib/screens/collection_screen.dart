@@ -204,11 +204,19 @@ class _CollectionScreenState extends State<CollectionScreen>
     unawaited(Navigator.of(context).maybePop());
   }
 
-  Future<CoverReturnTarget> _resolveReturnCover(Entry entry) async {
+  Future<CoverReturnTarget> _resolveReturnCover(
+    Entry entry, {
+    required bool restoreGridSelection,
+  }) async {
     // A Library filter can hide the volume reached by swiping. Respect the
     // filter; don't animate its cover into the originally tapped card.
     final entries = _latestEntries;
     final index = entries?.indexWhere((item) => item.id == entry.id) ?? -1;
+    // The reader uses the unfiltered order; select the same displayed card
+    // that the return animation targets, without enabling mouse selection.
+    if (mounted && restoreGridSelection) {
+      _gridSelection.value = index < 0 ? null : index;
+    }
     if (!mounted || index < 0 || !_gridController.hasClients) {
       return CoverReturnTarget(coverPath: entry.imagePath, rect: null);
     }
@@ -705,6 +713,9 @@ class _CollectionScreenState extends State<CollectionScreen>
                                   final streamable = extension == 'cbz';
                                   if (isArchive &&
                                       (entry.downloaded || streamable)) {
+                                    final restoreGridSelection =
+                                        Platform.isLinux &&
+                                        _gridSelection.value != null;
                                     final firstPageReady = ValueNotifier<bool>(
                                       false,
                                     );
@@ -747,8 +758,12 @@ class _CollectionScreenState extends State<CollectionScreen>
                                               openingState: openingState,
                                               skipReturnFade: skipReturnFade,
                                               returnTarget: returnTarget,
-                                              resolveReturnCover:
-                                                  _resolveReturnCover,
+                                              resolveReturnCover: (returnEntry) =>
+                                                  _resolveReturnCover(
+                                                    returnEntry,
+                                                    restoreGridSelection:
+                                                        restoreGridSelection,
+                                                  ),
                                             ),
                                           );
                                         },
