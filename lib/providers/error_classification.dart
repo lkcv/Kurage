@@ -65,26 +65,35 @@ ClassifiedError classifyError(Object? error) => switch (error) {
 /// Whether an interrupted transfer can be retried without changing its inputs.
 /// Retry scheduling is owned by the caller.
 bool isRetryableTransferError(Object error) {
-  if (error is InterruptedDownload ||
-      error is SocketException ||
-      error is HttpException ||
-      error is TimeoutException ||
-      error is HandshakeException) {
-    return true;
-  }
+  if (_isInterruptedTransfer(error)) return true;
   if (error is! DioException) return false;
-  final status = error.response?.statusCode;
-  if (status != null) {
-    return status == 408 || status == 429 || status >= 500;
-  }
-  // Streaming-body errors may be wrapped as DioExceptionType.unknown.
-  // File errors and malformed bodies must remain terminal failures.
-  if (error.error is FileSystemException || error.error is FormatException) {
+  final cause = error.error;
+  // Cancellation, TLS failures, and local/data errors cannot be repaired by
+  // repeating the same request. Check them before the HTTP status or type.
+  if (error.type == DioExceptionType.cancel ||
+      error.type == DioExceptionType.badCertificate ||
+      cause is DownloadCanceled ||
+      cause is TlsException ||
+      cause is FileSystemException ||
+      cause is FormatException) {
     return false;
   }
+  final status = error.response?.statusCode;
+  if (status != null && status >= 400) {
+    return status == 408 || status == 429 || status >= 500;
+  }
+  // A response may already have a successful status when its body fails.
+  // Unknown Dio errors are retryable only when the underlying cause is a
+  // recognized transfer interruption, not an arbitrary application error.
   return error.type == DioExceptionType.connectionError ||
       error.type == DioExceptionType.connectionTimeout ||
       error.type == DioExceptionType.receiveTimeout ||
       error.type == DioExceptionType.sendTimeout ||
-      error.type == DioExceptionType.unknown;
+      (error.type == DioExceptionType.unknown && _isInterruptedTransfer(cause));
 }
+
+bool _isInterruptedTransfer(Object? error) =>
+    error is InterruptedDownload ||
+    error is SocketException ||
+    error is HttpException ||
+    error is TimeoutException;

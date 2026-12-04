@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -6,6 +7,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:kurage/providers/jellyfin_api.dart';
 import 'package:kurage/providers/download_exceptions.dart';
+import 'package:kurage/providers/error_classification.dart';
 import 'package:kurage/variables.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -57,6 +59,13 @@ Future<bool> _validFile(File file, int size, int crc) async {
 }
 
 class CbzStream {
+  static const _retryDelays = [
+    Duration(milliseconds: 100),
+    Duration(milliseconds: 250),
+    Duration(milliseconds: 500),
+  ];
+  static const _retryBudget = Duration(seconds: 15);
+
   final String url;
   final String itemId;
   final Map<String, String> headers;
@@ -71,6 +80,7 @@ class CbzStream {
   bool _ready = false;
   String _fingerprint = '';
   final Map<int, Future<File>> _inflight = {};
+  final Set<CancelToken> _activeRangeTokens = {};
 
   CbzStream({
     required this.url,
@@ -79,7 +89,14 @@ class CbzStream {
     this.pageDirectory,
     this.cancelToken,
     this.onPageFetched,
-  });
+  }) {
+    // One parent listener for the entire stream, not one per archive range.
+    unawaited(cancelToken?.whenCancel.then<void>((_) {
+      for (final token in _activeRangeTokens) {
+        token.cancel();
+      }
+    }));
+  }
 
   int get pageCount => _pages.length;
   int pageSize(int index) => _pages[index].uncompressedSize;
@@ -116,23 +133,21 @@ class CbzStream {
     _cacheDir = pageDirectory ?? Directory('${temp.path}/cbz_stream_$itemId');
     await _cacheDir.create(recursive: true);
 
-    final first = await _api
-        .getItemDownloadRange(
-          itemId: itemId,
-          start: 0,
-          end: 0,
-          headers: headers,
-          cancelToken: cancelToken,
-        )
-        .timeout(const Duration(seconds: 15));
-    _checkRetryableStatus(first);
-    final contentRange = first.headers.value('content-range');
-    if (first.statusCode != 206 || contentRange == null) {
-      throw const FormatException('Server does not support CBZ byte ranges');
-    }
-    final match = RegExp(r'^bytes 0-0/(\d+)$').firstMatch(contentRange);
-    if (match == null) throw const FormatException('Invalid Content-Range');
-    _totalSize = int.parse(match.group(1)!);
+    final first = await _requestRange(
+      0,
+      0,
+      timeout: const Duration(seconds: 15),
+      validate: (response) {
+        final contentRange = response.headers.value('content-range');
+        if (response.statusCode != 206 || contentRange == null) {
+          throw const FormatException('Server does not support CBZ byte ranges');
+        }
+        if (!RegExp(r'^bytes 0-0/(\d+)$').hasMatch(contentRange)) {
+          throw const FormatException('Invalid Content-Range');
+        }
+      },
+    );
+    _totalSize = int.parse(first.headers.value('content-range')!.split('/').last);
     final etag = first.headers.value('etag');
     final modified = first.headers.value('last-modified');
     if (_totalSize < 22) throw const FormatException('Invalid ZIP size');
@@ -277,35 +292,138 @@ class CbzStream {
   }
 
   Future<Uint8List> _fetchRange(int start, int end) async {
-    _checkCanceled();
-    if (end < start) throw const FormatException('Invalid ZIP byte range');
-    final response = await _api
-        .getItemDownloadRange(
-          itemId: itemId,
-          start: start,
-          end: end,
-          headers: headers,
-          cancelToken: cancelToken,
-        )
-        .timeout(const Duration(seconds: 30));
-    final range = response.headers.value('content-range');
-    _checkRetryableStatus(response);
-    if (response.statusCode != 206 ||
-        range != 'bytes $start-$end/$_totalSize') {
-      throw const FormatException('Invalid ZIP byte-range response');
-    }
-    final bytes = response.data;
-    if (bytes == null || bytes.length != end - start + 1) {
-      throw const InterruptedDownload(
-        'Connection closed during ZIP byte range',
-      );
-    }
+    final response = await _requestRange(
+      start,
+      end,
+      validate: (response) {
+        final range = response.headers.value('content-range');
+        if (response.statusCode != 206 ||
+            range != 'bytes $start-$end/$_totalSize') {
+          throw const FormatException('Invalid ZIP byte-range response');
+        }
+      },
+    );
+    final bytes = response.data!;
     return bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
   }
 
-  void _checkRetryableStatus(Response<List<int>> response) {
+  // Retry the individual range, not the entire page or archive. Preserve the
+  // initial request timeout and cap all attempts and delays together.
+  Future<Response<List<int>>> _requestRange(
+    int start,
+    int end, {
+    Duration timeout = const Duration(seconds: 30),
+    required void Function(Response<List<int>>) validate,
+  }) async {
+    _checkCanceled();
+    if (end < start) throw const FormatException('Invalid ZIP byte range');
+    final budget = timeout + _retryBudget;
+    final elapsed = Stopwatch()..start();
+    for (var attempt = 0; ; attempt++) {
+      _checkCanceled();
+      final remaining = budget - elapsed.elapsed;
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('ZIP byte range retry budget exhausted', budget);
+      }
+      final attemptTimeout = remaining < timeout ? remaining : timeout;
+      try {
+        final response = await _requestRangeOnce(start, end, attemptTimeout);
+        _checkRangeStatus(response);
+        validate(response);
+        if (response.data?.length != end - start + 1) {
+          throw const InterruptedDownload(
+            'Connection closed during ZIP byte range',
+          );
+        }
+        return response;
+      } catch (error) {
+        _checkCanceled();
+        if (attempt >= _retryDelays.length || !isRetryableTransferError(error)) {
+          rethrow;
+        }
+        final remaining = budget - elapsed.elapsed;
+        final delay = _retryDelay(error, _retryDelays[attempt], remaining);
+        // Never retry sooner than Retry-After or beyond our time budget.
+        if (delay >= remaining) rethrow;
+        logger.w(
+          'CbzStream: $itemId bytes $start-$end failed ($error); '
+          'retry ${attempt + 1}/${_retryDelays.length} '
+          'in ${delay.inMilliseconds}ms',
+        );
+        await _waitForRetry(delay);
+      }
+    }
+  }
+
+  Future<Response<List<int>>> _requestRangeOnce(
+    int start,
+    int end,
+    Duration timeout,
+  ) async {
+    _checkCanceled();
+    final token = CancelToken();
+    _activeRangeTokens.add(token);
+    try {
+      final response = await _api
+          .getItemDownloadRange(
+            itemId: itemId,
+            start: start,
+            end: end,
+            headers: headers,
+            cancelToken: token,
+          )
+          .timeout(timeout, onTimeout: () {
+            token.cancel('ZIP byte range timed out');
+            throw TimeoutException('ZIP byte range timed out', timeout);
+          });
+      _checkCanceled();
+      return response;
+    } finally {
+      _activeRangeTokens.remove(token);
+    }
+  }
+
+  Future<void> _waitForRetry(Duration delay) async {
+    _checkCanceled();
+    final token = CancelToken();
+    _activeRangeTokens.add(token);
+    final completed = Completer<void>();
+    final timer = Timer(delay, completed.complete);
+    try {
+      await Future.any<void>([
+        completed.future,
+        token.whenCancel.then<void>((_) => throw const DownloadCanceled()),
+      ]);
+      _checkCanceled();
+    } finally {
+      timer.cancel();
+      _activeRangeTokens.remove(token);
+    }
+  }
+
+  Duration _retryDelay(Object error, Duration fallback, Duration remaining) {
+    if (error is! DioException) return fallback;
+    final value = error.response?.headers.value('retry-after')?.trim();
+    if (value == null || value.isEmpty) return fallback;
+    final seconds = int.tryParse(value);
+    Duration delay;
+    if (seconds != null) {
+      if (seconds < 0) return fallback;
+      if (seconds > remaining.inSeconds) return remaining;
+      delay = Duration(seconds: seconds);
+    } else {
+      try {
+        delay = HttpDate.parse(value).difference(DateTime.now());
+      } catch (_) {
+        return fallback;
+      }
+    }
+    return delay > fallback ? delay : fallback;
+  }
+
+  void _checkRangeStatus(Response<List<int>> response) {
     final status = response.statusCode;
-    if (status == 408 || status == 429 || (status != null && status >= 500)) {
+    if (status != null && status >= 400) {
       throw DioException(
         requestOptions: response.requestOptions,
         response: response,
