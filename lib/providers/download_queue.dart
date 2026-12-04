@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
@@ -12,6 +11,7 @@ import 'package:kurage/models/entry.dart';
 import 'package:kurage/providers/download_entry.dart';
 import 'package:kurage/providers/download_background.dart';
 import 'package:kurage/providers/download_exceptions.dart';
+import 'package:kurage/providers/error_classification.dart';
 import 'package:kurage/providers/supported_formats.dart';
 import 'package:kurage/providers/connection_manager.dart';
 
@@ -149,31 +149,6 @@ class DownloadQueue extends ChangeNotifier {
       '${quickReconnect ? ' (reconnect grace)' : ''}',
     );
     _retryTimer = Timer(Duration(seconds: seconds), _wakeWaitingJobs);
-  }
-
-  bool _recoverable(Object error) {
-    if (error is InterruptedDownload ||
-        error is SocketException ||
-        error is HttpException ||
-        error is TimeoutException ||
-        error is HandshakeException) {
-      return true;
-    }
-    if (error is! DioException) return false;
-    final status = error.response?.statusCode;
-    if (status != null) {
-      return status == 408 || status == 429 || status >= 500;
-    }
-    // Streaming-body errors may be wrapped as DioExceptionType.unknown.
-    // File errors and malformed bodies must remain terminal failures.
-    if (error.error is FileSystemException || error.error is FormatException) {
-      return false;
-    }
-    return error.type == DioExceptionType.connectionError ||
-        error.type == DioExceptionType.connectionTimeout ||
-        error.type == DioExceptionType.receiveTimeout ||
-        error.type == DioExceptionType.sendTimeout ||
-        error.type == DioExceptionType.unknown;
   }
 
   Future<DownloadJobState> _waitingState() async {
@@ -498,7 +473,7 @@ class DownloadQueue extends ChangeNotifier {
             continue;
           }
           job.error = error;
-          if (_recoverable(error)) {
+          if (isRetryableTransferError(error)) {
             job.state = await _waitingState();
             debugPrint(
               'DownloadQueue: ${job.id} interrupted ($error), '

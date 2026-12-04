@@ -61,3 +61,30 @@ ClassifiedError classifyError(Object? error) => switch (error) {
   UnsupportedError() => const ClassifiedError(AppErrorKind.unsupported),
   _ => const ClassifiedError(AppErrorKind.unknown),
 };
+
+/// Whether an interrupted transfer can be retried without changing its inputs.
+/// Retry scheduling is owned by the caller.
+bool isRetryableTransferError(Object error) {
+  if (error is InterruptedDownload ||
+      error is SocketException ||
+      error is HttpException ||
+      error is TimeoutException ||
+      error is HandshakeException) {
+    return true;
+  }
+  if (error is! DioException) return false;
+  final status = error.response?.statusCode;
+  if (status != null) {
+    return status == 408 || status == 429 || status >= 500;
+  }
+  // Streaming-body errors may be wrapped as DioExceptionType.unknown.
+  // File errors and malformed bodies must remain terminal failures.
+  if (error.error is FileSystemException || error.error is FormatException) {
+    return false;
+  }
+  return error.type == DioExceptionType.connectionError ||
+      error.type == DioExceptionType.connectionTimeout ||
+      error.type == DioExceptionType.receiveTimeout ||
+      error.type == DioExceptionType.sendTimeout ||
+      error.type == DioExceptionType.unknown;
+}
