@@ -58,6 +58,25 @@ class _ReaderScrollBehavior extends MaterialScrollBehavior {
 /// Explicit destination for desktop volume-boundary navigation.
 enum AdjacentVolumeStart { first, last }
 
+// Keep recovery budgets per page, not per reader session. A new successful
+// load or an explicit retry starts a fresh failure episode.
+class _PageLoadFailure {
+  _PageLoadFailure(
+    this.error, {
+    required this.foregroundAttempted,
+    required this.prefetchRetried,
+    required this.reconnectRetried,
+  }) : failedAt = DateTime.now();
+
+  final Object error;
+  final DateTime failedAt;
+  final bool foregroundAttempted;
+  final bool prefetchRetried;
+  final bool reconnectRetried;
+
+  bool get retryable => isRetryableTransferError(error);
+}
+
 class CbzReader extends StatefulWidget {
   final String title;
   final String comicId;
@@ -189,8 +208,10 @@ class _CbzReaderState extends State<CbzReader>
   Session? _streamSession;
   final Map<int, File> _pageCache = {};
   final Map<int, Future<File>> _pageLoads = {};
-  final Map<int, ClassifiedError> _failedPageLoads = {};
-  int _retryGeneration = 0;
+  final Map<int, _PageLoadFailure> _failedPageLoads = {};
+  static const _prefetchRetryCooldown = Duration(seconds: 1);
+  late final ConnectionManager _connectionManager;
+  bool _observedOffline = false;
   final Map<int, String> _chapterLabels = {};
   Future<void>? _streamInitialization;
   // The previous reader instance may still be copying pages when reopened.
@@ -211,6 +232,9 @@ class _CbzReaderState extends State<CbzReader>
     WidgetsBinding.instance.addObserver(this);
     title = widget.title;
     comicId = widget.comicId;
+    _connectionManager = context.read<ConnectionManager>();
+    _observedOffline = _connectionManager.status == ConnectionStatus.offline;
+    _connectionManager.addListener(_onConnectionChanged);
     _initialLoad = _load();
     DownloadQueue.instance.addListener(_onDownloadQueueChanged);
     _onDownloadQueueChanged();
@@ -256,6 +280,7 @@ class _CbzReaderState extends State<CbzReader>
       LinuxGamepadInput.instance.removeListener(_onGamepad);
     }
     WidgetsBinding.instance.removeObserver(this);
+    _connectionManager.removeListener(_onConnectionChanged);
     DownloadQueue.instance.removeListener(_onDownloadQueueChanged);
     _volumeSwipeMessageTimer?.cancel();
     _mouseOverlayTimer?.cancel();
@@ -651,15 +676,68 @@ class _CbzReaderState extends State<CbzReader>
     await Future.wait(futures);
   }
 
-  void _precacheAround(int index) {
+  void _onConnectionChanged() {
+    final status = _connectionManager.status;
+    if (status == ConnectionStatus.offline) {
+      _observedOffline = true;
+      return;
+    }
+    if (status != ConnectionStatus.online || !_observedOffline) return;
+    _observedOffline = false;
+    // A connection notification can arrive while a page load is completing.
+    // Recover on the next frame, after the in-flight map has been updated.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _loading ||
+          _exiting ||
+          !_appResumed ||
+          !_isStreaming ||
+          widget.stagedContinuation ||
+          _connectionManager.status != ConnectionStatus.online) {
+        return;
+      }
+      _precacheAround(_currentPage, reconnected: true);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  bool _canRecoverPage(
+    int index,
+    _PageLoadFailure failure, {
+    bool prefetch = false,
+    bool reconnected = false,
+  }) {
+    if (!_isStreaming || _exiting || !failure.retryable) return false;
+    if (index == _currentPage && !failure.foregroundAttempted) return true;
+    if (reconnected && !failure.reconnectRetried) return true;
+    return prefetch &&
+        !failure.foregroundAttempted &&
+        !failure.prefetchRetried &&
+        _connectionManager.status == ConnectionStatus.online &&
+        DateTime.now().difference(failure.failedAt) >= _prefetchRetryCooldown;
+  }
+
+  void _precacheAround(int index, {bool reconnected = false}) {
     if (!mounted || pageNums == 0) return;
     final start = (index - 3).clamp(0, pageNums - 1).toInt();
     final end = (index + 3).clamp(0, pageNums - 1).toInt();
+    var recovering = false;
     for (int i = start; i <= end; i++) {
-      if (_failedPageLoads.containsKey(i)) continue;
+      final failure = _failedPageLoads[i];
+      if (failure != null) {
+        if (!_canRecoverPage(
+          i,
+          failure,
+          prefetch: true,
+          reconnected: reconnected,
+        )) {
+          continue;
+        }
+        recovering = true;
+      }
       // _loadPageFile now waits for the durable copy. This is a read-through
       // cache, not an independent background snapshot of a temporary file.
-      _loadPageFile(i)
+      _loadPageFile(i, prefetch: true, reconnected: reconnected)
           .then((file) {
             if (mounted) {
               precacheImage(FileImage(file), context).catchError((
@@ -671,6 +749,9 @@ class _CbzReaderState extends State<CbzReader>
           })
           .catchError((Object _) {});
     }
+    // A failed page may already have an error widget rather than a builder
+    // attached to the new future. Rebind it when a recovery starts.
+    if (recovering && mounted && !_loading) setState(() {});
     _schedulePrefilterWindow(index);
   }
 
@@ -738,28 +819,74 @@ class _CbzReaderState extends State<CbzReader>
     );
   }
 
-  Future<File> _loadPageFile(int index) {
+  Future<File> _loadPageFile(
+    int index, {
+    bool prefetch = false,
+    bool reconnected = false,
+    bool manual = false,
+  }) {
     final existing = _pageLoads[index];
     if (existing != null) return existing;
-    final generation = _retryGeneration;
+    final failure = _failedPageLoads[index];
+    if (failure != null &&
+        !manual &&
+        !_canRecoverPage(
+          index,
+          failure,
+          prefetch: prefetch,
+          reconnected: reconnected,
+        )) {
+      return Future<File>.error(failure.error);
+    }
+    _failedPageLoads.remove(index);
+    final streaming = _isStreaming;
+    final previous = manual ? null : failure;
+    final foreground = manual || index == _currentPage;
+    var foregroundAttempted =
+        foreground || (previous?.foregroundAttempted ?? false);
+    final reconnectRetried =
+        (previous?.reconnectRetried ?? false) ||
+        (previous != null && reconnected);
+    final prefetchRetried =
+        (previous?.prefetchRetried ?? false) ||
+        (previous != null && !foreground && !reconnected);
     Future<File> load() async {
-      try {
-        final file = await _resolvePageFile(index);
-        _failedPageLoads.remove(index);
-        return file;
-      } catch (error) {
-        logger.w('CbzReader: could not load page ${index + 1}: $error');
-        if (generation == _retryGeneration) {
-          _failedPageLoads[index] = classifyError(error);
-          final session = _streamSession;
-          if (!_loading && _isStreaming && session != null && mounted) {
-            context.read<ConnectionManager>().reportConnectionFailure(
-              error,
-              session: session,
-            );
+      while (true) {
+        try {
+          final file = await _resolvePageFile(index);
+          _failedPageLoads.remove(index);
+          return file;
+        } catch (error) {
+          logger.w('CbzReader: could not load page ${index + 1}: $error');
+          // A speculative request can become the visible page while in flight.
+          // Give it its foreground attempt without replacing the shared future.
+          if (mounted &&
+              !_exiting &&
+              streaming &&
+              _isStreaming &&
+              !foregroundAttempted &&
+              index == _currentPage &&
+              isRetryableTransferError(error)) {
+            foregroundAttempted = true;
+            continue;
           }
+          if (mounted && streaming == _isStreaming) {
+            _failedPageLoads[index] = _PageLoadFailure(
+              error,
+              foregroundAttempted: foregroundAttempted,
+              prefetchRetried: prefetchRetried,
+              reconnectRetried: reconnectRetried,
+            );
+            final session = _streamSession;
+            if (!_loading && _isStreaming && session != null) {
+              _connectionManager.reportConnectionFailure(
+                error,
+                session: session,
+              );
+            }
+          }
+          rethrow;
         }
-        rethrow;
       }
     }
 
@@ -981,6 +1108,7 @@ class _CbzReaderState extends State<CbzReader>
       setState(() {
         _isStreaming = false;
         _switchingToLocal = false;
+        _failedPageLoads.clear();
       });
       _pageCache.clear();
       _prefilter.clear();
@@ -1885,9 +2013,8 @@ class _CbzReaderState extends State<CbzReader>
   }
 
   void _retryPage(int index) {
-    ++_retryGeneration;
-    setState(() => _failedPageLoads.clear());
-    _loadPageFile(index)
+    setState(() => _failedPageLoads.remove(index));
+    _loadPageFile(index, manual: true)
         .then((_) {
           if (!mounted) return;
           _precacheAround(index);
@@ -1955,7 +2082,9 @@ class _CbzReaderState extends State<CbzReader>
       }
     }
     final failure = _failedPageLoads[index];
-    if (failure != null) return _buildPageFailure(index, failure);
+    if (failure != null && !_canRecoverPage(index, failure)) {
+      return _buildPageFailure(index, classifyError(failure.error));
+    }
     final future = _loadPageFile(index);
     return FutureBuilder<File>(
       key: ObjectKey(future),

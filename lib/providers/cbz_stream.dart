@@ -91,11 +91,13 @@ class CbzStream {
     this.onPageFetched,
   }) {
     // One parent listener for the entire stream, not one per archive range.
-    unawaited(cancelToken?.whenCancel.then<void>((_) {
-      for (final token in _activeRangeTokens) {
-        token.cancel();
-      }
-    }));
+    unawaited(
+      cancelToken?.whenCancel.then<void>((_) {
+        for (final token in _activeRangeTokens) {
+          token.cancel();
+        }
+      }),
+    );
   }
 
   int get pageCount => _pages.length;
@@ -140,14 +142,18 @@ class CbzStream {
       validate: (response) {
         final contentRange = response.headers.value('content-range');
         if (response.statusCode != 206 || contentRange == null) {
-          throw const FormatException('Server does not support CBZ byte ranges');
+          throw const FormatException(
+            'Server does not support CBZ byte ranges',
+          );
         }
         if (!RegExp(r'^bytes 0-0/(\d+)$').hasMatch(contentRange)) {
           throw const FormatException('Invalid Content-Range');
         }
       },
     );
-    _totalSize = int.parse(first.headers.value('content-range')!.split('/').last);
+    _totalSize = int.parse(
+      first.headers.value('content-range')!.split('/').last,
+    );
     final etag = first.headers.value('etag');
     final modified = first.headers.value('last-modified');
     if (_totalSize < 22) throw const FormatException('Invalid ZIP size');
@@ -338,7 +344,8 @@ class CbzStream {
         return response;
       } catch (error) {
         _checkCanceled();
-        if (attempt >= _retryDelays.length || !isRetryableTransferError(error)) {
+        if (attempt >= _retryDelays.length ||
+            !isRetryableTransferError(error)) {
           rethrow;
         }
         final remaining = budget - elapsed.elapsed;
@@ -372,10 +379,13 @@ class CbzStream {
             headers: headers,
             cancelToken: token,
           )
-          .timeout(timeout, onTimeout: () {
-            token.cancel('ZIP byte range timed out');
-            throw TimeoutException('ZIP byte range timed out', timeout);
-          });
+          .timeout(
+            timeout,
+            onTimeout: () {
+              token.cancel('ZIP byte range timed out');
+              throw TimeoutException('ZIP byte range timed out', timeout);
+            },
+          );
       _checkCanceled();
       return response;
     } finally {
