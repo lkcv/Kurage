@@ -23,6 +23,7 @@ import 'package:kurage/screens/home_screen.dart';
 import 'package:kurage/providers/connection_manager.dart';
 import 'package:kurage/providers/download_queue.dart';
 import 'dart:io';
+import 'package:kurage/diagnostics/sony_frame_timing.dart';
 
 import 'package:provider/provider.dart';
 import 'package:kurage/providers/theme_provider.dart';
@@ -46,7 +47,20 @@ Future<String> get _localPath async {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 300 << 20;
+  installSonyFrameTimingProbe();
+
+  // Temporary Linux-only A/B test; retain the existing default everywhere.
+  var imageCacheMiB = 300;
+  if (Platform.isLinux) {
+    final override = int.tryParse(
+      Platform.environment['KURAGE_IMAGE_CACHE_MIB'] ?? '',
+    );
+    if (override != null && override > 0 && override <= 4096) {
+      imageCacheMiB = override;
+      print('ImageCache test limit: $imageCacheMiB MiB');
+    }
+  }
+  PaintingBinding.instance.imageCache.maximumSizeBytes = imageCacheMiB << 20;
   if (Platform.isLinux) {
     FlutterSecureStoragePlatform.instance = PassSecureStorage();
   }
