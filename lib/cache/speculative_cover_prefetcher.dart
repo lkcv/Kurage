@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:kurage/providers/download_queue.dart';
@@ -12,6 +13,10 @@ class SpeculativeCoverPrefetcher {
   static final instance = SpeculativeCoverPrefetcher._();
 
   static const idleDelay = Duration(milliseconds: 450);
+
+  static final _logStats =
+      const bool.fromEnvironment('KURAGE_SPECULATIVE_CACHE_LOGS') ||
+      Platform.environment['KURAGE_SPECULATIVE_CACHE_LOGS'] == '1';
   Object? _owner;
   int _generation = 0;
   Timer? _timer;
@@ -90,7 +95,9 @@ class SpeculativeCoverPrefetcher {
     try {
       final urls = await _urls!();
       if (!_valid(generation)) return;
-      debugPrint('Speculative [$label]: ${urls.length} covers to check');
+      if (_logStats) {
+        debugPrint('Speculative [$label]: ${urls.length} covers to check');
+      }
       final cache = CoverCacheManager.instance;
       for (final url in urls.toSet()) {
         if (!_valid(generation)) break;
@@ -120,7 +127,7 @@ class SpeculativeCoverPrefetcher {
     } catch (error) {
       debugPrint('Speculative cover cache: $error');
     } finally {
-      if (fetched + hits + failures > 0) {
+      if (failures > 0 || (_logStats && fetched + hits > 0)) {
         debugPrint(
           'Speculative [$label]: $fetched fetched, '
           '$hits cached, $failures failed',
