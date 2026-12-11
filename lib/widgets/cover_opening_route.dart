@@ -206,7 +206,13 @@ class _CoverOpeningTransition extends StatelessWidget {
                         opacity: coverFade * landingFade,
                         child: _ReaderOpeningCover(
                           coverPath: returnCoverPath,
-                          radius: 10 * shrink,
+                          radius:
+                              10 *
+                              const Interval(
+                                0.0,
+                                0.88,
+                                curve: Curves.easeOutCubic,
+                              ).transform(shrink),
                         ),
                       ),
                     ),
@@ -239,7 +245,14 @@ class _CoverOpeningTransition extends StatelessWidget {
                             )
                           : _ReaderOpeningCover(
                               coverPath: coverPath,
-                              radius: 10 * (1 - progress),
+                              radius:
+                                  10 *
+                                  (1 -
+                                      const Interval(
+                                        0.3,
+                                        1.0,
+                                        curve: Curves.easeInOutCubic,
+                                      ).transform(animation.value)),
                             ),
                     ),
                     if (arrived &&
