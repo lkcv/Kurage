@@ -65,8 +65,10 @@ Future<void> main() async {
     FlutterSecureStoragePlatform.instance = PassSecureStorage();
   }
 
-  // Keep system bars hidden; edge swipes reveal them temporarily.
-  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  // Android applies its immersive window policy in MainActivity.
+  if (!Platform.isAndroid) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  }
 
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(

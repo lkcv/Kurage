@@ -402,7 +402,9 @@ class _CbzReaderState extends State<CbzReader>
               'of volume $comicId without a network request',
             );
             _pageController = PageController(initialPage: _currentPage);
-            SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+            if (!Platform.isAndroid) {
+              SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+            }
             await _finishOpening();
             if (!mounted) return;
             if (widget.adjacentVolumeStart != null) saveProgress(_currentPage);
@@ -465,7 +467,9 @@ class _CbzReaderState extends State<CbzReader>
           chapterLabels: _chapterLabels,
         );
       }
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      if (!Platform.isAndroid) {
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      }
       await _finishOpening();
       if (mounted) {
         if (widget.adjacentVolumeStart != null) saveProgress(_currentPage);

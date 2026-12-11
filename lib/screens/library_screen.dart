@@ -1,3 +1,4 @@
+import 'package:kurage/widgets/collection_page_route.dart';
 // The purpose of this file is to create the library screen (this is part of the list of screens in the bottom navigation bar)
 import 'dart:async';
 import 'dart:io';
@@ -783,8 +784,8 @@ class LibraryScreenState extends State<LibraryScreen>
 
   Future<void> _openFolder(Folder folder) async {
     _stopSpeculative();
-    final collectionRoute = PageRouteBuilder<void>(
-      pageBuilder: (context, animation, secondaryAnimation) => CollectionScreen(
+    final collectionRoute = CollectionPageRoute<void>(
+      builder: (context) => CollectionScreen(
         folderId: folder.id,
         name: folder.name,
         image: folder.image,
@@ -793,23 +794,6 @@ class LibraryScreenState extends State<LibraryScreen>
         readingOnly: _filter.readingOnly,
         selectFirstVolume: Platform.isLinux && _gridSelection.value != null,
       ),
-      transitionDuration: const Duration(milliseconds: 280),
-      reverseTransitionDuration: const Duration(milliseconds: 240),
-      transitionsBuilder: (context, animation, _, child) {
-        final progress = animation.drive(
-          CurveTween(curve: Curves.easeOutCubic),
-        );
-        return FadeTransition(
-          opacity: progress,
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: const Offset(0.018, 0),
-              end: Offset.zero,
-            ).animate(progress),
-            child: child,
-          ),
-        );
-      },
     );
     await Navigator.of(context).push<void>(collectionRoute);
     // Navigator.push completes when pop begins. Wait for the
