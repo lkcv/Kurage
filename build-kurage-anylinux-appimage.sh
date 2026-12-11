@@ -18,7 +18,6 @@ if [[ "${KURAGE_APPIMAGE_CONTAINER:-0}" != 1 ]]; then
     -e URUNTIME_PRELOAD=1 \
     -e "UPDATE_SONY=${UPDATE_SONY:-0}" \
     -e "REBUILD_SONY=${REBUILD_SONY:-0}" \
-    -e "SONY_RENDERER=${SONY_RENDERER:-gles3}" \
     -e "VULKAN_PROBE_ONLY=${VULKAN_PROBE_ONLY:-0}" \
     -e "VULKAN_PROBE_FIXTURE=${VULKAN_PROBE_FIXTURE:-0}" \
     -e "SKIP_FLUTTER_BUILD=${SKIP_FLUTTER_BUILD:-0}" \
@@ -28,14 +27,8 @@ fi
 
 cd /src
 ROOT=$PWD
-SONY_RENDERER=${SONY_RENDERER:-gles3}
-case "$SONY_RENDERER" in
-  gles3) renderer_suffix=; sony_build_dir=build ;;
-  vulkan) renderer_suffix=-vulkan; sony_build_dir=build/vulkan-runner ;;
-  *) echo 'SONY_RENDERER must be gles3 or vulkan.' >&2; exit 1 ;;
-esac
-BUNDLE="$ROOT/build/elinux-kurage${renderer_suffix}"
-WORK="$ROOT/build/appimage${renderer_suffix}"
+BUNDLE="$ROOT/build/elinux-kurage"
+WORK="$ROOT/build/appimage"
 TOOLCHAINS="$ROOT/build/toolchains"
 SONY_SOURCE="$ROOT/build/sony-embedder"
 SONY_REPO='https://github.com/lkcv/flutter-embedded-linux.git'
@@ -55,7 +48,7 @@ VERSION="$(awk '/^version: / {sub(/\+.*/, "", $2); print $2; exit}' pubspec.yaml
 
 export APPDIR="$WORK/Kurage.AppDir"
 export OUTPATH="$WORK/dist"
-export OUTNAME="Kurage-${VERSION}-$(uname -m)${renderer_suffix}.AppImage"
+export OUTNAME="Kurage-${VERSION}-$(uname -m).AppImage"
 export DESKTOP="$WORK/com.lkcv.kurage.desktop"
 SOURCE_ICON="$ROOT/ios/Runner/Assets.xcassets/AppIcon.appiconset/AppIcon~ios-marketing.png"
 export ICON="$WORK/kurage.png"
@@ -152,15 +145,22 @@ if [[ ! -f "$SONY_SOURCE/build/libflutter_engine.so" ]] || \
   install -Dm755 "$ENGINE_LIB" "$SONY_SOURCE/build/libflutter_engine.so"
 fi
 
+# Require the embedder with runtime Vulkan/GLES3 selection.
+git -C "$SONY_SOURCE" merge-base --is-ancestor \
+  0e84b92f12e084bb65cebf718b58b8738f2e9faf HEAD || {
+  echo 'Sony embedder is outdated; rebuild with UPDATE_SONY=1.' >&2
+  exit 1
+}
+
 SONY_REV="$(git -C "$SONY_SOURCE" rev-parse HEAD)"
 [[ -z "$(git -C "$SONY_SOURCE" status --porcelain)" ]] || SONY_REV="${SONY_REV}-dirty"
 ENGINE_HASH="$(sha256sum "$ENGINE_LIB" | cut -d' ' -f1)"
-SONY_BUILD_ID="${SONY_REV}-release-vsync-${SONY_RENDERER}-${ENGINE_HASH}"
+SONY_BUILD_ID="${SONY_REV}-release-vsync-dual-renderer-${ENGINE_HASH}"
 if [[ ! -x "$BUNDLE/flutter-client" || ! -f "$BUNDLE/lib/libflutter_engine.so" || \
       ! -f "$SONY_STAMP" || "$(cat "$SONY_STAMP" 2>/dev/null)" != "$SONY_BUILD_ID" || \
       "$SONY_REV" == *-dirty || "${REBUILD_SONY:-0}" == 1 ]]; then
-  SONY_RENDERER="$SONY_RENDERER" bash "$SONY_SOURCE/build-wayland.sh"
-  install -Dm755 "$SONY_SOURCE/$sony_build_dir/flutter-client" "$BUNDLE/flutter-client"
+  env -u SONY_RENDERER bash "$SONY_SOURCE/build-wayland.sh"
+  install -Dm755 "$SONY_SOURCE/build/vulkan-runner/flutter-client" "$BUNDLE/flutter-client"
   install -Dm755 "$ENGINE_LIB" "$BUNDLE/lib/libflutter_engine.so"
   printf '%s\n' "$SONY_BUILD_ID" > "$SONY_STAMP"
 else
