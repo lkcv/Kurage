@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/painting.dart' as painting show applyBoxFit;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kurage/cache/cover_cache.dart';
@@ -202,11 +204,9 @@ class _CoverOpeningTransition extends StatelessWidget {
                       rect: returningRect,
                       child: Opacity(
                         opacity: coverFade * landingFade,
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(10 * shrink),
-                          child: _ReaderOpeningCover(
-                            coverPath: returnCoverPath,
-                          ),
+                        child: _ReaderOpeningCover(
+                          coverPath: returnCoverPath,
+                          radius: 10 * shrink,
                         ),
                       ),
                     ),
@@ -237,11 +237,9 @@ class _CoverOpeningTransition extends StatelessWidget {
                               radius: 10,
                               shadowColor: Colors.transparent,
                             )
-                          : ClipRRect(
-                              borderRadius: BorderRadius.circular(
-                                10 * (1 - progress),
-                              ),
-                              child: _ReaderOpeningCover(coverPath: coverPath),
+                          : _ReaderOpeningCover(
+                              coverPath: coverPath,
+                              radius: 10 * (1 - progress),
                             ),
                     ),
                     if (arrived &&
@@ -271,28 +269,89 @@ class _CoverOpeningTransition extends StatelessWidget {
 /// Display the uncropped cover in exactly the same viewport and fit mode
 /// used by the reader. Grid thumbnails are intentionally cropped to 0.64.
 class _ReaderOpeningCover extends StatelessWidget {
-  const _ReaderOpeningCover({required this.coverPath});
+  const _ReaderOpeningCover({required this.coverPath, required this.radius});
 
   final String coverPath;
+  final double radius;
+
+  Widget _clipFrame(
+    BuildContext context,
+    Widget child,
+    int? frame,
+    bool wasSynchronouslyLoaded,
+  ) {
+    // Native Image supplies its decoded RawImage to the frame builder.
+    // Reuse its dimensions without resolving another image stream.
+    if (radius <= 0 || child is! RawImage) return child;
+    final image = child.image;
+    if (image == null) return child;
+
+    return ClipRRect(
+      clipper: _FittedCoverClipper(
+        imageSize: Size(image.width.toDouble(), image.height.toDouble()),
+        radius: radius,
+      ),
+      child: child,
+    );
+  }
+
+  Widget _fallback() => Image.asset(
+    'assets/images/NoCoverArt.png',
+    fit: BoxFit.contain,
+    excludeFromSemantics: true,
+    frameBuilder: _clipFrame,
+  );
 
   @override
   Widget build(BuildContext context) {
     if (coverPath.isEmpty || coverPath.toLowerCase() == 'asset') {
-      return Image.asset('assets/images/NoCoverArt.png', fit: BoxFit.contain);
+      return _fallback();
     }
+
     if (coverPath.startsWith('http://') || coverPath.startsWith('https://')) {
-      return CachedNetworkImage(
-        imageUrl: coverUrl(coverPath),
-        cacheManager: CoverCacheManager.instance,
+      return Image(
+        image: CachedNetworkImageProvider(
+          coverUrl(coverPath),
+          cacheManager: CoverCacheManager.instance,
+        ),
         fit: BoxFit.contain,
-        fadeInDuration: Duration.zero,
-        fadeOutDuration: Duration.zero,
-        placeholderFadeInDuration: Duration.zero,
-        placeholder: (context, url) => const SizedBox.shrink(),
-        errorWidget: (context, url, error) =>
-            Image.asset('assets/images/NoCoverArt.png', fit: BoxFit.contain),
+        filterQuality: FilterQuality.low,
+        excludeFromSemantics: true,
+        frameBuilder: _clipFrame,
+        errorBuilder: (context, error, stackTrace) => _fallback(),
       );
     }
-    return Image.file(File(coverPath), fit: BoxFit.contain);
+
+    return Image.file(
+      File(coverPath),
+      fit: BoxFit.contain,
+      excludeFromSemantics: true,
+      frameBuilder: _clipFrame,
+    );
   }
+}
+
+/// Match the centered destination rectangle used by BoxFit.contain.
+/// The surrounding layout may include letterboxing or pillarboxing.
+class _FittedCoverClipper extends CustomClipper<RRect> {
+  const _FittedCoverClipper({required this.imageSize, required this.radius});
+
+  final Size imageSize;
+  final double radius;
+
+  @override
+  RRect getClip(Size size) {
+    final fitted = painting.applyBoxFit(BoxFit.contain, imageSize, size);
+
+    final rect = Alignment.center.inscribe(
+      fitted.destination,
+      Offset.zero & size,
+    );
+
+    return RRect.fromRectAndRadius(rect, Radius.circular(radius));
+  }
+
+  @override
+  bool shouldReclip(_FittedCoverClipper oldClipper) =>
+      oldClipper.imageSize != imageSize || oldClipper.radius != radius;
 }
