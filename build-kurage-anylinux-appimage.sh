@@ -18,6 +18,9 @@ if [[ "${KURAGE_APPIMAGE_CONTAINER:-0}" != 1 ]]; then
     -e URUNTIME_PRELOAD=1 \
     -e "UPDATE_SONY=${UPDATE_SONY:-0}" \
     -e "REBUILD_SONY=${REBUILD_SONY:-0}" \
+    -e "SONY_RENDERER=${SONY_RENDERER:-gles3}" \
+    -e "VULKAN_PROBE_ONLY=${VULKAN_PROBE_ONLY:-0}" \
+    -e "VULKAN_PROBE_FIXTURE=${VULKAN_PROBE_FIXTURE:-0}" \
     -e "SKIP_FLUTTER_BUILD=${SKIP_FLUTTER_BUILD:-0}" \
     docker.io/library/archlinux:latest \
     bash ./build-kurage-anylinux-appimage.sh
@@ -25,8 +28,14 @@ fi
 
 cd /src
 ROOT=$PWD
-BUNDLE="$ROOT/build/elinux-kurage"
-WORK="$ROOT/build/appimage"
+SONY_RENDERER=${SONY_RENDERER:-gles3}
+case "$SONY_RENDERER" in
+  gles3) renderer_suffix=; sony_build_dir=build ;;
+  vulkan) renderer_suffix=-vulkan; sony_build_dir=build/vulkan-runner ;;
+  *) echo 'SONY_RENDERER must be gles3 or vulkan.' >&2; exit 1 ;;
+esac
+BUNDLE="$ROOT/build/elinux-kurage${renderer_suffix}"
+WORK="$ROOT/build/appimage${renderer_suffix}"
 TOOLCHAINS="$ROOT/build/toolchains"
 SONY_SOURCE="$ROOT/build/sony-embedder"
 SONY_REPO='https://github.com/lkcv/flutter-embedded-linux.git'
@@ -46,7 +55,7 @@ VERSION="$(awk '/^version: / {sub(/\+.*/, "", $2); print $2; exit}' pubspec.yaml
 
 export APPDIR="$WORK/Kurage.AppDir"
 export OUTPATH="$WORK/dist"
-export OUTNAME="Kurage-${VERSION}-$(uname -m).AppImage"
+export OUTNAME="Kurage-${VERSION}-$(uname -m)${renderer_suffix}.AppImage"
 export DESKTOP="$WORK/com.lkcv.kurage.desktop"
 SOURCE_ICON="$ROOT/ios/Runner/Assets.xcassets/AppIcon.appiconset/AppIcon~ios-marketing.png"
 export ICON="$WORK/kurage.png"
@@ -63,7 +72,26 @@ pacman -Syu --needed --noconfirm \
   base-devel git curl wget unzip xz zip tar file python which \
   clang cmake ninja pkgconf gtk3 libsecret \
   wayland wayland-protocols libxkbcommon libglvnd \
+  vulkan-headers vulkan-icd-loader \
   patchelf binutils
+# Build the standalone probe in Podman; run it on the graphical host.
+if [[ "${VULKAN_PROBE_ONLY:-0}" == 1 ]]; then
+  [[ -f "$SONY_SOURCE/build-vulkan-probe.sh" ]] || {
+    echo 'Apply the Vulkan device patch to build/sony-embedder first.' >&2
+    exit 1
+  }
+  bash "$SONY_SOURCE/build-vulkan-probe.sh"
+  if [[ "${VULKAN_PROBE_FIXTURE:-0}" == 1 ]]; then
+    [[ -x "$FLUTTER_SDK/bin/flutter" &&
+       "$(cat "$FLUTTER_SDK/bin/internal/engine.version")" == "$FLUTTER_ENGINE_REV" ]] || {
+      echo 'Build Kurage once to cache the matching Flutter SDK before building the fixture.' >&2
+      exit 1
+    }
+    mkdir -p "$PUB_CACHE"
+    bash "$SONY_SOURCE/tools/vulkan-probe/build-flutter-fixture.sh" "$FLUTTER_SDK/bin/flutter"
+  fi
+  exit 0
+fi
 mkdir -p "$TOOLCHAINS" "$WORK" "$PUB_CACHE"
 
 # A fixed Flutter SDK release and a matching raw release engine are essential:
@@ -127,12 +155,12 @@ fi
 SONY_REV="$(git -C "$SONY_SOURCE" rev-parse HEAD)"
 [[ -z "$(git -C "$SONY_SOURCE" status --porcelain)" ]] || SONY_REV="${SONY_REV}-dirty"
 ENGINE_HASH="$(sha256sum "$ENGINE_LIB" | cut -d' ' -f1)"
-SONY_BUILD_ID="${SONY_REV}-release-vsync-${ENGINE_HASH}"
+SONY_BUILD_ID="${SONY_REV}-release-vsync-${SONY_RENDERER}-${ENGINE_HASH}"
 if [[ ! -x "$BUNDLE/flutter-client" || ! -f "$BUNDLE/lib/libflutter_engine.so" || \
       ! -f "$SONY_STAMP" || "$(cat "$SONY_STAMP" 2>/dev/null)" != "$SONY_BUILD_ID" || \
       "$SONY_REV" == *-dirty || "${REBUILD_SONY:-0}" == 1 ]]; then
-  bash "$SONY_SOURCE/build-wayland.sh"
-  install -Dm755 "$SONY_SOURCE/build/flutter-client" "$BUNDLE/flutter-client"
+  SONY_RENDERER="$SONY_RENDERER" bash "$SONY_SOURCE/build-wayland.sh"
+  install -Dm755 "$SONY_SOURCE/$sony_build_dir/flutter-client" "$BUNDLE/flutter-client"
   install -Dm755 "$ENGINE_LIB" "$BUNDLE/lib/libflutter_engine.so"
   printf '%s\n' "$SONY_BUILD_ID" > "$SONY_STAMP"
 else
