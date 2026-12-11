@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/widgets.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:kurage/providers/error_classification.dart';
@@ -54,9 +55,13 @@ class ConnectionManager extends ChangeNotifier with WidgetsBindingObserver {
     logger.d('ConnectionManager: startMonitoring called');
 
     WidgetsBinding.instance.addObserver(this);
-    _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
-      _onConnectivityChanged,
-    );
+    // Linux may use networkd, iwd or another network manager.
+    // Server polling remains authoritative without NetworkManager.
+    if (!Platform.isLinux) {
+      _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
+        _onConnectivityChanged,
+      );
+    }
 
     _startPolling();
     await validateStartup();

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
@@ -152,6 +153,10 @@ class DownloadQueue extends ChangeNotifier {
   }
 
   Future<DownloadJobState> _waitingState() async {
+    // Linux recovery is driven by authenticated server connectivity.
+    // Do not assume NetworkManager is installed.
+    if (Platform.isLinux) return DownloadJobState.waitingForServer;
+
     try {
       final interfaces = await Connectivity().checkConnectivity();
       if (interfaces.isNotEmpty &&
