@@ -57,7 +57,7 @@ Future<void> main() async {
     );
     if (override != null && override > 0 && override <= 4096) {
       imageCacheMiB = override;
-      print('ImageCache test limit: $imageCacheMiB MiB');
+      debugPrint('ImageCache test limit: $imageCacheMiB MiB');
     }
   }
   PaintingBinding.instance.imageCache.maximumSizeBytes = imageCacheMiB << 20;
