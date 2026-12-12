@@ -107,7 +107,6 @@ Future<void> main() async {
     // create the file
     await File("$localPath/kurage.log").create();
   }
-  debugPrint("localPath: $localPath");
 
   final loggedIn = (await isar.logins.count()) > 0;
   runApp(MyApp(loggedIn: loggedIn));
